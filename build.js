@@ -1275,6 +1275,278 @@ function addProjectIndexTopicAnchors(html, sourcePath) {
   return html.replace(/<tr\b([^>]*)>/gi, (rowMarkup, attributes) => addAnchor(rowMarkup, attributes));
 }
 
+const SITE_ORIGIN = "https://sagecode.org";
+const DEFAULT_SOCIAL_IMAGE = `${SITE_ORIGIN}/assets/images/SageCode.jpg`;
+
+function escapeHtmlAttr(value) {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function toCanonicalSiteUrl(sourcePath) {
+  if (!sourcePath || !isPathInside(sourcePath, PUBLIC_DIR)) {
+    return null;
+  }
+
+  const relPosix = path.relative(PUBLIC_DIR, sourcePath).replace(/\\/g, "/");
+  if (!relPosix || relPosix.startsWith("..")) {
+    return null;
+  }
+
+  if (relPosix === "index.html") {
+    return `${SITE_ORIGIN}/`;
+  }
+
+  if (relPosix.endsWith("/index.html")) {
+    return `${SITE_ORIGIN}/${relPosix.slice(0, -"index.html".length)}`;
+  }
+
+  if (relPosix.endsWith(".html")) {
+    return `${SITE_ORIGIN}/${relPosix.slice(0, -".html".length)}/`;
+  }
+
+  return `${SITE_ORIGIN}/${relPosix}`;
+}
+
+function formatSegmentLabel(segment) {
+  const special = {
+    cpp: "C++",
+    csharp: "C#",
+    css: "CSS",
+    html: "HTML",
+    javascript: "JavaScript",
+    tscript: "TypeScript",
+    plsql: "PL/SQL",
+    wasm: "WebAssembly",
+    cse: "Computer Science & Engineering",
+    dsa: "Data Structures & Algorithms",
+    dba: "Database Administration",
+    hpc: "High Performance Computing",
+    tek: "Tech & DevOps",
+    sml: "Statistics & Machine Learning",
+    osd: "Operating Systems & Design",
+    dsk: "Desktop & Systems",
+    csa: "Computer Architecture"
+  };
+
+  const lower = String(segment || "").toLowerCase();
+  if (special[lower]) {
+    return special[lower];
+  }
+
+  return lower
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+function buildSeoJsonLdGraph(relPosix, canonicalUrl, titleText, descriptionText) {
+  const parts = relPosix.split("/").filter(Boolean);
+  const items = [{ name: "Home", item: `${SITE_ORIGIN}/` }];
+
+  if (parts[0] === "roadmaps") {
+    items.push({ name: "Roadmaps", item: `${SITE_ORIGIN}/roadmaps/` });
+    if (parts.length >= 2 && parts[1] !== "index.html") {
+      const track = parts[1];
+      if (parts.length === 2 && track.endsWith(".html")) {
+        items.push({ name: titleText || formatSegmentLabel(track.replace(/\.html$/i, "")), item: canonicalUrl });
+      } else {
+        const trackUrl = `${SITE_ORIGIN}/roadmaps/${track}/`;
+        items.push({ name: formatSegmentLabel(track), item: trackUrl });
+        if (parts.length >= 3 && parts[2] !== "index.html") {
+          items.push({ name: titleText || formatSegmentLabel(parts[parts.length - 1].replace(/\.html$/i, "")), item: canonicalUrl });
+        }
+      }
+    }
+  } else if (parts[0] === "projects") {
+    items.push({ name: "Projects", item: `${SITE_ORIGIN}/projects/` });
+    if (parts.length >= 2 && parts[1] !== "index.html") {
+      const project = parts[1];
+      if (parts.length === 2 && project.endsWith(".html")) {
+        items.push({ name: titleText || formatSegmentLabel(project.replace(/\.html$/i, "")), item: canonicalUrl });
+      } else {
+        const projectUrl = `${SITE_ORIGIN}/projects/${project}/`;
+        items.push({ name: formatSegmentLabel(project), item: projectUrl });
+        if (parts.length >= 3 && parts[2] !== "index.html") {
+          items.push({ name: titleText || formatSegmentLabel(parts[parts.length - 1].replace(/\.html$/i, "")), item: canonicalUrl });
+        }
+      }
+    }
+  } else if (parts.length >= 1 && parts[0] !== "index.html") {
+    items.push({ name: titleText || formatSegmentLabel(parts[0].replace(/\.html$/i, "")), item: canonicalUrl });
+  }
+
+  const graph = [
+    {
+      "@type": "BreadcrumbList",
+      itemListElement: items.map((entry, idx) => ({
+        "@type": "ListItem",
+        position: idx + 1,
+        name: entry.name,
+        item: entry.item
+      }))
+    }
+  ];
+
+  const isTrackIndex = parts[0] === "roadmaps" && parts.length === 3 && parts[2] === "index.html";
+  const isTrackTopic = parts[0] === "roadmaps" && parts.length === 3 && parts[2] !== "index.html";
+
+  if (isTrackIndex) {
+    graph.push({
+      "@type": "Course",
+      name: titleText || `${formatSegmentLabel(parts[1])} Roadmap`,
+      description: descriptionText || `Structured ${formatSegmentLabel(parts[1])} learning roadmap on Sage-Code.`,
+      url: canonicalUrl,
+      isAccessibleForFree: true,
+      provider: {
+        "@type": "Organization",
+        name: "Sage-Code Laboratory",
+        sameAs: `${SITE_ORIGIN}/`
+      }
+    });
+  } else if (isTrackTopic) {
+    graph.push({
+      "@type": "LearningResource",
+      name: titleText || formatSegmentLabel(parts[2].replace(/\.html$/i, "")),
+      description: descriptionText || `${formatSegmentLabel(parts[1])} tutorial on Sage-Code.`,
+      url: canonicalUrl,
+      learningResourceType: "Tutorial",
+      isAccessibleForFree: true,
+      provider: {
+        "@type": "Organization",
+        name: "Sage-Code Laboratory",
+        sameAs: `${SITE_ORIGIN}/`
+      }
+    });
+  }
+
+  return {
+    "@context": "https://schema.org",
+    "@graph": graph
+  };
+}
+
+function optimizeSeoMetadata(html, sourcePath) {
+  let transformed = html;
+
+  // Fix legacy absolute /images/ URLs in social/schema tags (assets live under /assets/images/).
+  transformed = transformed.replace(/https:\/\/sagecode\.org\/images\//gi, `${SITE_ORIGIN}/assets/images/`);
+
+  // Defer synchronous Prism script in <head> so HTML parsing is not blocked (improves FCP/LCP).
+  transformed = transformed.replace(
+    /<script\b([^>]*\bsrc=["'][^"']*\/prism\.js["'][^>]*)><\/script>/gi,
+    (fullMatch, attrs) => {
+      if (/\b(?:defer|async)\b/i.test(attrs)) {
+        return fullMatch;
+      }
+      return `<script${attrs} defer></script>`;
+    }
+  );
+
+  if (!sourcePath || !isPathInside(sourcePath, PUBLIC_DIR) || !sourcePath.toLowerCase().endsWith(".html")) {
+    return transformed;
+  }
+
+  const relPosix = path.relative(PUBLIC_DIR, sourcePath).replace(/\\/g, "/");
+  if (!relPosix || /(^|\/)demo\//i.test(relPosix)) {
+    return transformed;
+  }
+
+  const headMatch = transformed.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i);
+  if (!headMatch) {
+    return transformed;
+  }
+
+  const headContent = headMatch[1];
+  if (/http-equiv\s*=\s*["']refresh["']/i.test(headContent)) {
+    return transformed;
+  }
+  if (/<meta\b[^>]*name\s*=\s*["']robots["'][^>]*noindex/i.test(headContent) ||
+      /<meta\b[^>]*noindex[^>]*name\s*=\s*["']robots["']/i.test(headContent)) {
+    return transformed;
+  }
+
+  const canonicalUrl = toCanonicalSiteUrl(sourcePath);
+  if (!canonicalUrl) {
+    return transformed;
+  }
+
+  const titleMatch = headContent.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+  const titleText = titleMatch ? titleMatch[1].replace(/\s+/g, " ").trim() : "Sage-Code Laboratory";
+
+  const descMatch =
+    headContent.match(/<meta\b[^>]*name\s*=\s*["']description["'][^>]*content\s*=\s*["']([^"']*)["'][^>]*>/i) ||
+    headContent.match(/<meta\b[^>]*content\s*=\s*["']([^"']*)["'][^>]*name\s*=\s*["']description["'][^>]*>/i);
+  const descriptionText = descMatch ? descMatch[1].replace(/\s+/g, " ").trim() : "";
+
+  const additions = [];
+
+  if (/<link\b[^>]*rel\s*=\s*["']canonical["'][^>]*>/i.test(headContent)) {
+    transformed = transformed.replace(
+      /(<link\b[^>]*rel\s*=\s*["']canonical["'][^>]*\bhref\s*=\s*["'])([^"']*)(["'][^>]*>)/i,
+      `$1${canonicalUrl}$3`
+    );
+  } else {
+    additions.push(`  <link rel="canonical" href="${canonicalUrl}">`);
+  }
+
+  if (/<meta\b[^>]*property\s*=\s*["']og:url["'][^>]*>/i.test(headContent)) {
+    transformed = transformed.replace(
+      /(<meta\b[^>]*property\s*=\s*["']og:url["'][^>]*\bcontent\s*=\s*["'])([^"']*)(["'][^>]*>)/i,
+      `$1${canonicalUrl}$3`
+    );
+  } else {
+    additions.push(`  <meta property="og:url" content="${canonicalUrl}">`);
+  }
+
+  const isIndexPage = relPosix === "index.html" || relPosix.endsWith("/index.html");
+  if (!/<meta\b[^>]*property\s*=\s*["']og:type["']/i.test(headContent)) {
+    additions.push(`  <meta property="og:type" content="${isIndexPage ? "website" : "article"}">`);
+  }
+  if (!/<meta\b[^>]*property\s*=\s*["']og:title["']/i.test(headContent) && titleText) {
+    additions.push(`  <meta property="og:title" content="${escapeHtmlAttr(titleText)}">`);
+  }
+  if (!/<meta\b[^>]*property\s*=\s*["']og:description["']/i.test(headContent) && descriptionText) {
+    additions.push(`  <meta property="og:description" content="${escapeHtmlAttr(descriptionText)}">`);
+  }
+  if (!/<meta\b[^>]*property\s*=\s*["']og:image["']/i.test(headContent)) {
+    additions.push(`  <meta property="og:image" content="${DEFAULT_SOCIAL_IMAGE}">`);
+  }
+  if (!/<meta\b[^>]*property\s*=\s*["']og:site_name["']/i.test(headContent)) {
+    additions.push('  <meta property="og:site_name" content="Sage-Code Laboratory">');
+  }
+
+  if (!/<meta\b[^>]*name\s*=\s*["']twitter:card["']/i.test(headContent)) {
+    additions.push('  <meta name="twitter:card" content="summary_large_image">');
+  }
+  if (!/<meta\b[^>]*name\s*=\s*["']twitter:title["']/i.test(headContent) && titleText) {
+    additions.push(`  <meta name="twitter:title" content="${escapeHtmlAttr(titleText)}">`);
+  }
+  if (!/<meta\b[^>]*name\s*=\s*["']twitter:description["']/i.test(headContent) && descriptionText) {
+    additions.push(`  <meta name="twitter:description" content="${escapeHtmlAttr(descriptionText)}">`);
+  }
+  if (!/<meta\b[^>]*name\s*=\s*["']twitter:image["']/i.test(headContent)) {
+    additions.push(`  <meta name="twitter:image" content="${DEFAULT_SOCIAL_IMAGE}">`);
+  }
+
+  if (!/<script\b[^>]*\btype\s*=\s*["']application\/ld\+json["']/i.test(transformed)) {
+    const schemaPayload = JSON.stringify(
+      buildSeoJsonLdGraph(relPosix, canonicalUrl, titleText, descriptionText)
+    ).replace(/</g, "\\u003c");
+    additions.push(`  <script type="application/ld+json">${schemaPayload}</script>`);
+  }
+
+  if (additions.length > 0) {
+    transformed = transformed.replace(/<\/head>/i, `${additions.join("\n")}\n</head>`);
+  }
+
+  return transformed;
+}
+
 function optimizeHtmlOutput(html, headerTemplate, footerTemplate, sourcePath) {
   let transformed = html;
   const enforceCommonFooter = shouldEnforceCommonFooter(sourcePath);
@@ -1298,6 +1570,7 @@ function optimizeHtmlOutput(html, headerTemplate, footerTemplate, sourcePath) {
   transformed = transformed.replace(/\b(href|src)=(['"])([^"']*?)roadmap\.html\2/gi, "$1=$2$3roadmaps/$2");
   transformed = transformed.replace(/\b(href|src)=(['"])([^"']*?)community\.html\2/gi, "$1=$2$3community/$2");
 
+  transformed = optimizeSeoMetadata(transformed, sourcePath);
   transformed = externalizeInlineScripts(transformed, sourcePath);
   return transformed;
 }

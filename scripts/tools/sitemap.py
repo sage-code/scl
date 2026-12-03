@@ -13,6 +13,7 @@ Modes:
 import argparse
 import os
 import re
+import subprocess
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from urllib.parse import urljoin
@@ -32,6 +33,7 @@ EXCLUDE_PATTERNS = {
     "-content.html",           # Content fragment files
     "/components/",            # Non-route components folder
     "/layouts/",               # Shared HTML partials (not standalone pages)
+    "/demo/",                  # Runnable demo snippets (not standalone search pages)
     "index.html" if os.path.exists("components") else None,  # components/index if exists
     # Add specific drafting/WIP pages if needed
 }
@@ -54,12 +56,6 @@ URL_PATTERNS = {
     # Main roadmap hub - very high priority
     "/roadmaps/": {"priority": 0.95, "changefreq": "weekly"},
     "/roadmaps/index": {"priority": 0.95, "changefreq": "weekly"},
-    
-    # Roadmap auth pages - high priority
-    "/roadmaps/login": {"priority": 0.8, "changefreq": "monthly"},
-    "/roadmaps/register": {"priority": 0.8, "changefreq": "monthly"},
-    "/roadmaps/profile": {"priority": 0.8, "changefreq": "monthly"},
-    "/roadmaps/reset-password": {"priority": 0.7, "changefreq": "yearly"},
     
     # Roadmap track hubs (learning paths) - high priority
     "/roadmaps/cse/": {"priority": 0.9, "changefreq": "monthly"},
@@ -130,9 +126,10 @@ def should_exclude(file_path, relative_path, url):
     if file_path.endswith(".html") and has_noindex_meta(file_path):
         return True
 
-    # Exclude template files
+    # Exclude template files and demo snippets (normalized to forward slashes)
+    norm_rel = "/" + relative_path.replace("\\", "/").lstrip("./")
     for exclude_pattern in EXCLUDE_PATTERNS:
-        if exclude_pattern in relative_path or exclude_pattern in url:
+        if exclude_pattern in norm_rel or exclude_pattern in url:
             return True
     
     # Exclude files in excluded directories
@@ -221,13 +218,68 @@ def has_noindex_meta(file_path):
     return False
 
 
-def get_last_modified(file_path):
-    """Get file modification date or return today's date"""
+def build_git_lastmod_map(source_dir):
+    """Build a map of repo-relative HTML paths to their latest git commit date (YYYY-MM-DD).
+
+    Dirty or untracked working-tree files are omitted so callers fall back to
+    filesystem mtime for uncommitted edits.
+    """
+    lastmod_map = {}
+    dirty_paths = set()
+    try:
+        status_proc = subprocess.run(
+            ["git", "-C", source_dir, "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=15,
+        )
+        if status_proc.returncode == 0:
+            for line in status_proc.stdout.splitlines():
+                if len(line) > 3:
+                    path_part = line[3:].strip().split(" -> ")[-1].strip('"')
+                    dirty_paths.add(path_part.replace("\\", "/"))
+
+        log_proc = subprocess.run(
+            ["git", "-C", source_dir, "log", "--name-only", "--format=__DATE__%cs", "--", "*.html"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=30,
+        )
+        if log_proc.returncode != 0:
+            return lastmod_map
+
+        current_date = None
+        for raw_line in log_proc.stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("__DATE__"):
+                current_date = line[len("__DATE__"):]
+                continue
+            if current_date and line.endswith(".html"):
+                norm_path = line.replace("\\", "/")
+                if norm_path not in dirty_paths and norm_path not in lastmod_map:
+                    lastmod_map[norm_path] = current_date
+    except Exception:
+        return {}
+    return lastmod_map
+
+
+def get_last_modified(file_path, relative_path=None, git_lastmod_map=None):
+    """Get latest git commit date (falling back to filesystem mtime)."""
+    if relative_path and git_lastmod_map:
+        norm_rel = relative_path.replace("\\", "/").lstrip("./")
+        if norm_rel in git_lastmod_map:
+            return git_lastmod_map[norm_rel]
     try:
         timestamp = os.path.getmtime(file_path)
         mod_date = datetime.fromtimestamp(timestamp)
         return mod_date.strftime("%Y-%m-%d")
-    except:
+    except Exception:
         return datetime.now().strftime("%Y-%m-%d")
 
 
@@ -236,12 +288,13 @@ def generate_sitemap(base_url, source_dir, output_file):
     
     # Dictionary to store unique URLs (avoid duplicates)
     urls_dict = {}
+    git_lastmod_map = build_git_lastmod_map(source_dir)
     
     print("[*] Scanning for HTML files...")
     excluded_count = 0
     
     # Walk through all directories
-    skip_dirs = {'node_modules', '__pycache__', '.git', 'public', 'layouts', 'scripts', 'agents', 'manual', 'tracking', 'api'}
+    skip_dirs = {'node_modules', '__pycache__', '.git', 'public', 'layouts', 'scripts', 'agents', 'manual', 'tracking', 'api', 'demo'}
     for root, dirs, files in os.walk(source_dir):
         # Skip hidden directories and non-public folders
         dirs[:] = [d for d in dirs if not d.startswith('.') and d not in skip_dirs]
@@ -263,7 +316,7 @@ def generate_sitemap(base_url, source_dir, output_file):
                 # Skip duplicate URLs
                 if url not in urls_dict:
                     priority, changefreq = get_priority_and_freq(url)
-                    lastmod = get_last_modified(file_path)
+                    lastmod = get_last_modified(file_path, relative_path, git_lastmod_map)
                     
                     urls_dict[url] = {
                         "priority": priority,
@@ -360,6 +413,7 @@ def update_sitemap(base_url, source_dir, output_file, changed, deleted):
         return
 
     touched = 0
+    git_lastmod_map = build_git_lastmod_map(source_dir) if changed else {}
 
     for rel_path in deleted:
         url = to_canonical_url(base_url, rel_path)
@@ -385,7 +439,7 @@ def update_sitemap(base_url, source_dir, output_file, changed, deleted):
         entry = {
             "priority": priority,
             "changefreq": changefreq,
-            "lastmod": get_last_modified(file_path),
+            "lastmod": get_last_modified(file_path, rel_path, git_lastmod_map),
         }
         if urls_dict.get(url) != entry:
             urls_dict[url] = entry
